@@ -3,10 +3,13 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from fakes import DEAD_RABBIT
+from fakes import DEAD_RABBIT, counter_value, metric_points
 from fastapi import FastAPI
 from faststream.rabbit import RabbitBroker
 from httpx import AsyncClient
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -155,3 +158,26 @@ async def test_concurrent_redelivery_writes_single_row(
 
     assert sorted(outcomes) == [False, False, False, False, True]
     assert await count_rows(app.state.engine, message.task_id) == 1
+
+
+async def test_rejected_task_leaves_error_trace_and_metrics(
+    app: FastAPI,
+    client: AsyncClient,
+    rejected: list[TaskMessage],
+    spans: InMemorySpanExporter,
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    before = counter_value(metric_reader, "fraud.api.tasks", outcome="rejected")
+
+    response = await client.post("/api/v1/tasks", json=TRANSACTION)
+
+    assert response.status_code == 503
+    server = next(span for span in spans.get_finished_spans() if span.name == "POST /api/v1/tasks")
+    assert server.status.status_code is StatusCode.ERROR
+    assert server.attributes is not None
+    assert server.attributes["http.response.status_code"] == 503
+    assert server.attributes["fraud.task.id"] == str(rejected[0].task_id)
+    assert any(event.name == "exception" for event in server.events)
+    assert counter_value(metric_reader, "fraud.api.tasks", outcome="rejected") == before + 1
+    durations = metric_points(metric_reader, "http.server.request.duration")
+    assert any(point.attributes.get("http.response.status_code") == 503 for point in durations)

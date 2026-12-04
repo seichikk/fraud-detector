@@ -2,13 +2,46 @@ import os
 from collections.abc import AsyncIterator, Iterator
 
 import pytest
+import structlog
 from fakes import DEAD_DATABASE, DEAD_RABBIT
 from fastapi import FastAPI
 from faststream.rabbit import TestRabbitBroker
 from httpx import ASGITransport, AsyncClient
+from opentelemetry import metrics, trace
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from fraud_detector.core.config import Settings
-from fraud_detector.main import create_app
+
+SPANS = InMemorySpanExporter()
+METRICS = InMemoryMetricReader()
+_tracer_provider = TracerProvider()
+_tracer_provider.add_span_processor(SimpleSpanProcessor(SPANS))
+trace.set_tracer_provider(_tracer_provider)
+metrics.set_meter_provider(MeterProvider(metric_readers=[METRICS]))
+
+from fraud_detector.main import create_app  # noqa: E402
+
+
+@pytest.fixture
+def spans() -> InMemorySpanExporter:
+    SPANS.clear()
+    return SPANS
+
+
+@pytest.fixture
+def metric_reader() -> InMemoryMetricReader:
+    return METRICS
+
+
+@pytest.fixture(autouse=True)
+def clean_log_context() -> Iterator[None]:
+    structlog.contextvars.clear_contextvars()
+    yield
+    structlog.contextvars.clear_contextvars()
 
 
 @pytest.fixture

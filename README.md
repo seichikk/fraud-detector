@@ -1,6 +1,6 @@
 # fraud-detector
 
-Сервис ищет мошеннические транзакции. Модель живёт в MLflow, задачи на скоринг ходят через RabbitMQ, результаты складываются в Postgres. Задачи приходят двумя путями: по одной через HTTP и пачкой из CSV-файла. Главная тема этой версии — противодавление: когда воркеры не успевают, конвейер не раздувается и ничего не теряет.
+Сервис ищет мошеннические транзакции. Модель живёт в MLflow, задачи на скоринг ходят через RabbitMQ, результаты складываются в Postgres. Задачи приходят двумя путями: по одной через HTTP и пачкой из CSV-файла. Главная тема прошлой версии — противодавление: когда воркеры не успевают, конвейер не раздувается и ничего не теряет. Эта версия делает конвейер наблюдаемым: структурированные логи в Loki, сквозные трейсы в Tempo, метрики в Prometheus и дашборд с алертами в Grafana. Подробности — в разделе [«Наблюдаемость»](#наблюдаемость).
 
 ## Как всё связано
 
@@ -43,6 +43,14 @@ docker compose ps
 ```
 
 Поднимутся Postgres, RabbitMQ с панелью управления, API на `localhost:8000`, один воркер и MLflow. Панель RabbitMQ: <http://localhost:15672>, логин и пароль `guest`.
+
+Стек наблюдаемости включается профилями, все сразу — так:
+
+```bash
+docker compose --profile observability up -d --build
+```
+
+Grafana откроется на <http://localhost:3000> с дашбордом «Конвейер». Профили по отдельности описаны в разделе [«Наблюдаемость»](#наблюдаемость).
 
 Второй воркер:
 
@@ -124,6 +132,14 @@ curl -X POST "$(docker compose port worker 8000)/process" \
 | `INFERENCE_SECONDS` | `0.2` | искусственная длительность inference |
 | `WORKER_GRACEFUL_TIMEOUT` | `30` | сколько воркер ждёт задачи в работе при остановке |
 | `SOURCE_MIN_BACKOFF_SECONDS`, `SOURCE_MAX_BACKOFF_SECONDS` | `0.01`, `0.5` | границы паузы источника после отказа брокера |
+| `LOG_LEVEL` | `INFO` | уровень логов, один для своего кода и библиотек |
+| `OTEL_SERVICE_NAME` | `fraud-api`, `fraud-worker`, `fraud-source` | имя сервиса в трейсах, метриках и логах |
+| `OTEL_RESOURCE_ATTRIBUTES` | `deployment.environment.name=dev` | окружение, при желании `service.version` и `service.instance.id` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | в compose `http://otel-collector:4318`, на хосте `http://127.0.0.1:4318` | куда слать трейсы и метрики по OTLP/HTTP |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `3` | сколько секунд SDK пытается отправить пачку, прежде чем выбросить |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `parentbased_always_on`, `1.0` | семплирование трейсов |
+| `OTEL_METRIC_EXPORT_INTERVAL` | в compose `5000` | как часто SDK отправляет метрики, мс |
+| `OTEL_SDK_DISABLED` | `false` | `true` выключает экспорт телеметрии совсем |
 
 `QUEUE_MAX_LENGTH`, `MAX_DELIVERIES` и `TASKS_QUEUE` должны совпадать у API, воркеров и источника: каждый из них объявляет очередь, а RabbitMQ не даст объявить уже существующую очередь с другими аргументами. В compose эти переменные вынесены в общий якорь `x-queue-env`.
 
@@ -267,10 +283,13 @@ WHERE tasks.status <> 'done'
 
 | файл | что проверяет | что нужно |
 |---|---|---|
-| `test_worker.py` | обработчик через `TestRabbitBroker`: сохранение, повтор, мусор, ошибка модели, ручки воркера | ничего |
-| `test_source.py` | паузу источника, ленивое чтение, повтор той же задачи после отказа, остановку по сигналу | ничего |
+| `test_worker.py` | обработчик через `TestRabbitBroker`: сохранение, повтор, мусор, ошибка модели, ручки воркера; сквозной трейс, inference дочерний к process, ошибки и DLQ в спанах, метрики, логи мягкой остановки | ничего |
+| `test_logs.py` | JSON-формат, одинаковые поля у своих логов и логов библиотек, task_id и trace_id из контекста, стектрейс, маскировка паролей, уровень из конфигурации, ограничение жалоб SDK | ничего |
+| `test_telemetry.py` | атрибуты ресурса из `OTEL_*`, бакеты из конфигурации, выключение через `OTEL_SDK_DISABLED`, передача контекста в пул потоков | ничего |
+| `test_messaging.py` | task_id из заголовка сообщения попадает в контекст логов и не протекает в следующее | ничего |
+| `test_source.py` | паузу источника, ленивое чтение, повтор той же задачи после отказа, остановку по сигналу; отдельный трейс на строку со ссылкой на пакет, отказы и паузы в трейсе и метриках, логи замедления | ничего |
 | `test_model_loading.py` | загрузку по alias и повторные попытки | ничего |
-| `test_tasks_api.py` | 202, 503 с `Retry-After` и без строки в базе, 404, 422, идемпотентную запись | `TEST_DATABASE_URL` |
+| `test_tasks_api.py` | 202, 503 с `Retry-After` и без строки в базе, 404, 422, идемпотентную запись; трейс 503 со статусом ERROR и метрики отказа | `TEST_DATABASE_URL` |
 | `test_backpressure.py` | настоящий RabbitMQ: отказ при переполнении, источник с медленным воркером ничего не теряет, ядовитое сообщение в DLQ после трёх попыток, мусор в DLQ сразу, остановка дожидается задач | Docker для Testcontainers или `TEST_RABBIT_URL` |
 
 ```bash
@@ -363,3 +382,271 @@ uv run python scripts/experiment.py plot
 5. **Память источника не зависит от сценария**: 54 МБ везде, потому что он читает файл построчно. Ограничение защищает брокер и время ответа, а источник и так ничего не копит.
 6. **Без prefetch очередь перетекает в воркеры.** По 2000 сообщений на воркер, плюс 90 МБ памяти, задачи невидимы для лимита и для второго воркера. Мягкая остановка с prefetch 5 занимает 0,3–0,5 секунды, а здесь 32 секунды: воркер упёрся в `WORKER_GRACEFUL_TIMEOUT` и отменил то, что не успел. Сообщения не потерялись, брокер вернул их в очередь, но такой воркер не перезапустишь быстро. Отсюда и лишние 1100 обработанных задач в таблице: воркеры дожёвывали свой запас уже после конца замера, к 120-й секунде все три сценария обработали поровну, около 3300.
 7. **Второй воркер в бездонной очереди не спасает.** Скорость обработки удваивается, но очередь за вторую минуту сократилась всего на пару тысяч задач. Чтобы разобрать оставшиеся 16 600, двум воркерам нужно ещё больше семи минут, и это если новых задач не будет. С лимитом второй воркер сразу вдвое сокращает время задачи и вдвое ускоряет источник.
+
+## Наблюдаемость
+
+По логам, трейсам и метрикам видно, что происходит со всем конвейером и с каждой задачей. Приложение ничего не знает о хранилищах: логи пишет в stdout, трейсы и метрики отдаёт по OTLP в OpenTelemetry Collector. Весь стек наблюдаемости можно выключить, конвейер продолжит работать.
+
+```mermaid
+flowchart LR
+    subgraph app[приложение: docker compose up -d]
+        api[fraud-api]
+        source[fraud-source]
+        worker[fraud-worker × N]
+        rabbit[(RabbitMQ)]
+    end
+    subgraph obs[наблюдаемость: профили compose]
+        vector[Vector] --> loki[(Loki)]
+        collector[OTel Collector<br/>memory_limiter → batch] --> tempo[(Tempo)]
+        prometheus[(Prometheus)]
+        grafana[Grafana]
+    end
+    api & source & worker -.->|JSON в stdout, docker.sock только чтение| vector
+    api & source & worker -->|OTLP/HTTP: трейсы и метрики| collector
+    collector -->|:8889, pull| prometheus
+    rabbit -->|:15692, pull| prometheus
+    loki & tempo & prometheus --> grafana
+```
+
+### запуск по частям
+
+| команда | что поднимается |
+|---|---|
+| `docker compose up -d` | только приложение; логи в stdout, экспорт телеметрии пропускается |
+| `docker compose --profile logs up -d` | плюс Vector и Loki |
+| `docker compose --profile traces up -d` | плюс Collector и Tempo |
+| `docker compose --profile metrics up -d` | плюс Collector и Prometheus |
+| `docker compose --profile observability up -d` | всё, включая Grafana |
+
+Стек описан в `observability/compose.yaml` и подключается из `docker-compose.yml` через `include`. У каждого сервиса стека есть профиль, а `depends_on` приложения на них не ссылается. Конфиги лежат рядом: `otel-collector.yaml`, `prometheus.yaml`, `loki.yaml`, `tempo/tempo.yaml`, `log-agent/vector.yaml`, `grafana/provisioning/*`, `grafana/dashboards/pipeline.json`.
+
+| что | адрес |
+|---|---|
+| Grafana | <http://localhost:3000>, логин и пароль из `GRAFANA_ADMIN_USER` и `GRAFANA_ADMIN_PASSWORD`, по умолчанию `admin` и `admin` |
+| Prometheus | <http://localhost:9090> |
+| Loki, Tempo | `localhost:3100`, `localhost:3200`, напрямую нужны только для отладки |
+| Collector для процессов на хосте | `127.0.0.1:4318` (OTLP/HTTP), `127.0.0.1:4317` (OTLP/gRPC); именно IPv4: Docker публикует порт только на нём, а `localhost` сначала резолвится в `::1` |
+
+Grafana настроена только кодом: источники данных, папка с дашбордом и правила алертов поднимаются из provisioning. После `docker compose down -v` и повторного `--profile observability up -d` всё на месте без единого клика.
+
+### что выбрано и почему
+
+| сигнал | выбор | почему |
+|---|---|---|
+| библиотека логов | structlog | `bind_contextvars` из коробки: task_id привязывается один раз и попадает во все записи задачи. Одна цепочка процессоров (время, уровень, service, trace_id, маскировка секретов, JSON) обслуживает и свои логгеры, и stdlib-логгеры библиотек через `ProcessorFormatter`, поэтому uvicorn, FastStream, aiormq, MLflow и предупреждения Python выходят в том же формате. `python-json-logger` — только форматтер, contextvars и trace_id пришлось бы прикручивать руками; loguru живёт в своей экосистеме и перехватывает stdlib через костыль |
+| агент логов | Vector | 40 МБ памяти под нагрузкой, читает логи контейнеров через Docker API с фильтром по метке проекта, лейблы вычисляет на VRL из полей JSON |
+| хранилище логов | Loki | индексирует только лейблы потока, строки хранит сжатыми чанками: дёшево по диску и памяти (около 120 МБ на стенде). Встроен в Grafana: из лога в трейс и обратно ссылки работают без плагинов. Поиск по task_id — это фильтр строк внутри трёх потоков за выбранный интервал; на объёмах стенда он укладывается в доли секунды |
+| трейсы | OpenTelemetry SDK → Collector → Tempo | Tempo хранит трейсы блоками на диске без индекса по атрибутам и ищет их через TraceQL, Grafana связывает его с Loki и Prometheus штатно. Collector отделяет приложение от хранилища: адрес, батчинг, защита от перегрузки и выбор бэкенда меняются без пересборки сервисов |
+| метрики | push по OTLP в Collector, Prometheus забирает с Collector | см. ниже |
+
+**Pull или push.** Источник — короткоживущий пакетный процесс: `docker compose run --rm` даёт контейнеру случайное имя, через минуту-другую он завершается. Prometheus не узнал бы, кого опрашивать, а последние значения счётчиков пропали бы вместе с процессом, не дождавшись очередного опроса. Поэтому все три сервиса одинаково отправляют метрики по OTLP: раз в 5 секунд (`OTEL_METRIC_EXPORT_INTERVAL`) и обязательно при выходе. Перед завершением источник вызывает `MeterProvider.shutdown()`, и последние значения уходят. При старте он сразу отправляет нулевые значения своих счётчиков. Каждый запуск — новый ряд, и без нулевой точки Prometheus первым увидел бы уже накопленное значение, а `rate` и `increase` потеряли бы всё, что было до первого скрейпа. Запуск короче интервала скрейпа (5 с) успевает закончиться раньше, чем Prometheus увидит ноль: проверено на 50 строках, `increase` по нему ноль. Поэтому итоговые плитки источника на дашборде считаются через `max_over_time` по рядам запусков: каждый ряд начинается с нуля, его максимум — итог запуска, и короткий запуск тоже виден (`sum(max_over_time(fraud_source_published_total[3m]))` дал 50). Collector держит их ещё 5 минут (`metric_expiration`) и отдаёт Prometheus по `:8889`. RabbitMQ живёт долго и сам публикует метрики на `:15692`, его Prometheus опрашивает напрямую. Смерть цели при pull видна по `up == 0`, при push — по пропаже свежих точек: ряд перестаёт обновляться и через `metric_expiration` исчезает.
+
+### логи
+
+Каждая запись — одна строка JSON в stdout с одинаковым набором полей у всех сервисов:
+
+```json
+{
+    "timestamp": "2026-11-13T13:13:59.712224Z",
+    "level": "info",
+    "service": "fraud-worker",
+    "event": "task.done",
+    "message": "задача обработана, результат записан",
+    "task_id": "f0976284-7b42-4cbd-96ae-26fc0866c188",
+    "trace_id": "46e8b46ba19ff6a9d527b3fbc6c0fffa",
+    "span_id": "2492567f21e34674",
+    "is_fraud": false,
+    "queue_wait_seconds": 0.002,
+    "logger": "fraud_detector.worker",
+    "env": "dev",
+    "instance": "fdec26a6a1df-1",
+    "version": "1.0.0"
+}
+```
+
+В stdout это одна строка, здесь разбита для чтения.
+
+- `service`, `env`, `instance`, `version` берутся из того же ресурса OpenTelemetry, что и у трейсов: `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`. Логи и трейсы одного процесса подписаны одинаково.
+- `event` — машинное имя ключевого события, по нему удобно фильтровать. `message` — текст для человека.
+- `trace_id` и `span_id` добавляет процессор structlog, если запись сделана внутри спана. Это относится и к логам библиотек.
+- Уровень задаёт `LOG_LEVEL`.
+- Секреты маскирует процессор `redact_secrets`. Пароль в любом URL вида `схема://user:пароль@` заменяется на `***`, поля `password`, `token`, `secret` скрываются целиком. То же правило применяет к трейсам `RedactingSpanExporter`: исключения попадают в спан вместе со стектрейсом и цепочкой причин, а MLflow и драйверы любят включать туда адрес с паролем. Содержимое транзакций не логируется: только идентификаторы, итог и длительности.
+- Проверки живости в лог на INFO не попадают: `/healthz` API пишется на DEBUG, ручки воркера не логируются вовсе. В трейсы и HTTP-метрики проверки тоже не идут.
+
+Как task_id попадает во все записи. При публикации `publish_task` кладёт task_id в заголовок `x-task-id` и в `correlation_id`. У воркера `TaskContextMiddleware` в `on_receive` (самый ранний шаг обработки) вызывает `bind_contextvars(task_id=...)`. aiormq обрабатывает каждое сообщение в отдельной asyncio-задаче, поэтому привязка живёт ровно одно сообщение. Все записи обработчика, включая служебные записи FastStream и записи из пула потоков, содержат task_id, хотя в коде его никто не передаёт. Заголовок читается до разбора тела, так что task_id есть даже у сообщения, которое не прошло схему. После разбора обработчик перепривязывает task_id из тела: сообщения, опубликованные прошлой версией без заголовка, тоже подписаны. API привязывает task_id сразу после генерации, источник — на время публикации каждой строки.
+
+Ключевые события:
+
+| событие (`event`) | уровень | сервис | что значит |
+|---|---|---|---|
+| `model.loaded` | info | воркер | модель загружена: `model_name`, `model_alias` и фактическая `model_version` из реестра |
+| `model.load_retry`, `model.load_failed` | warning, error | воркер | MLflow не ответил: очередная попытка или отказ |
+| `source.throttled` | warning | источник | брокер впервые отказал, очередь полна, источник начинает ждать |
+| `source.rejected` | debug | источник | каждый отдельный отказ с номером попытки и паузой; на INFO их сотни, поэтому DEBUG |
+| `source.resumed` | info | источник | 5 секунд без отказов, источник снова публикует без пауз |
+| `source.progress` | info | источник | раз в 5 секунд: опубликовано, отказов, скорость, пауза, сколько проспал |
+| `api.rejected` | warning | API | брокер не принял задачу, ответ 503 с `Retry-After` |
+| `task.failed` | error | воркер | обработка упала: стектрейс в `exception`, `attempt` и `max_attempts` |
+| `task.dead_lettered` | error | воркер | перевод в DLQ, `reason`: `schema` (мусор) или `delivery_limit` (попытки исчерпаны) |
+| `task.cancelled` | warning | воркер | остановка не дождалась задачи за `WORKER_GRACEFUL_TIMEOUT`, сообщение вернётся в очередь |
+| `shutdown.started`, `shutdown.finished` | info | все | начало и конец мягкой остановки; у воркера с `in_flight` в начале, `unfinished` и `took_seconds` в конце; если что-то прервано, `shutdown.finished` пишется на warning |
+
+Лейблы потоков в Loki — только `service`, `level` и `env`: около 30 потоков на весь проект. Их вычисляет Vector из полей JSON. У текстовых логов RabbitMQ, Postgres и MLflow `service` берётся из имени compose-сервиса, а уровень — из первого слова-уровня в строке. task_id и trace_id остаются полями записи. Loki заводит отдельный поток на каждую уникальную комбинацию лейблов. Лейбл task_id превратил бы файл на 6000 строк в 6000 потоков по одной-две строки: раздутый индекс, крошечные чанки, упор в лимит потоков на арендатора и медленные запросы, которые обходят тысячи потоков. В поле записи task_id ничего не стоит при записи, а ищется фильтром строк по трём потокам.
+
+Агент получает `/var/run/docker.sock` только на чтение и берёт логи лишь контейнеров с меткой `com.docker.compose.project=fraud-detector`. Логи самого стека наблюдаемости (метка `ru.fraud-detector.observability`) он пропускает, иначе Loki читал бы сам себя.
+
+### трейсы
+
+Инструментация — OpenTelemetry SDK, экспорт по OTLP/HTTP в Collector (`OTEL_EXPORTER_OTLP_ENDPOINT`). FastAPI и драйвер asyncpg инструментированы автоматически, RabbitMQ — встроенной `RabbitTelemetryMiddleware` FastStream. Она кладёт контекст в заголовок `traceparent` при публикации и продолжает трейс при обработке.
+
+Задача из API — один трейс через все процессы:
+
+```text
+POST /api/v1/tasks                      fraud-api      15 мс
+├─ INSERT, BEGIN, COMMIT                fraud-api      asyncpg
+├─ tasks.tasks create                   fraud-api
+│  ├─ tasks.tasks publish               fraud-api       4 мс  ← ждём подтверждения брокера
+│  └─ tasks.tasks process               fraud-worker  357 мс  fraud.task.id, fraud.delivery.attempt
+│     ├─ inference                      fraud-worker  269 мс  ml.model.alias, ml.model.version
+│     └─ db.save_result                 fraud-worker   84 мс  fraud.task.duplicate
+│        └─ BEGIN, INSERT, COMMIT       fraud-worker  asyncpg
+```
+
+Сколько задача ждала в очереди, видно по разрыву между концом `publish` и началом `process`. То же число лежит в логе `task.done` (`queue_wait_seconds`) и в гистограмме `fraud_task_queue_wait_seconds`.
+
+Ручные спаны:
+
+- **`inference`** с атрибутами `ml.model.name`, `ml.model.alias`, `ml.model.version`, `fraud.probability`. Inference идёт в `ThreadPoolExecutor`, а пул потоков не наследует contextvars. `core.telemetry.run_in_executor` копирует контекст (`contextvars.copy_context()`) и запускает функцию в нём, поэтому спан становится дочерним к `process`, а не корнем, и логи из потока сохраняют task_id. Тест `test_task_trace_continues_from_publisher` это проверяет.
+- **`db.save_result`** — запись результата с атрибутом `fraud.task.duplicate`.
+- **`source.task`** — по одному трейсу на строку файла. Пустой родительский контекст начинает новый `trace_id`, иначе весь файл склеился бы в один трейс на тысячи спанов. Трейсы задач ссылаются на спан `source.batch` через span link. Каждый отказ брокера — событие `broker_rejected` (попытка, причина, пауза), каждая пауза — дочерний спан `source.backoff` своей длительности.
+- **`model.load`** при старте воркера, **`worker.shutdown`** на время мягкой остановки.
+
+Ошибки. Упавшая попытка даёт спаны `process` и `inference` со статусом ERROR и событием `exception` (`record_exception`). На `process` есть атрибут `fraud.delivery.attempt` и событие `retry_scheduled` с паузой. Повторная доставка несёт тот же `traceparent`, поэтому все попытки ядовитого сообщения лежат в одном трейсе, а у последней есть событие `dead_lettered` с `reason=delivery_limit`. Мусор, не прошедший схему, даёт ERROR и `dead_lettered` с `reason=schema` с первой же попытки. Ответ 503 — серверный спан `POST /api/v1/tasks` со статусом ERROR, исключением `TaskRejectedError` и событием `load_shed`.
+
+Все настройки телеметрии — переменные `OTEL_*`, адресов в коде нет. В compose адрес Collector `http://otel-collector:4318` прописан без подстановки из `.env`: в `.env` лежит адрес для процессов на хосте, а внутри контейнера `localhost` — это сам контейнер. При запуске через `uv run` точки входа переносят `OTEL_*` из `.env` в окружение процесса (`load_otel_env_file`). Без этого SDK, который читает только окружение, не увидел бы ни `OTEL_SDK_DISABLED`, ни адрес, ни семплер.
+
+Атрибуты ресурса задаются переменными: `OTEL_SERVICE_NAME` (`fraud-api`, `fraud-worker`, `fraud-source`), `OTEL_RESOURCE_ATTRIBUTES` (`deployment.environment.name`, при желании `service.version` и `service.instance.id`). Если `service.instance.id` не задан, берётся `<hostname>-<pid>`. В контейнере hostname — это короткий id контейнера из `docker ps`, поэтому два воркера из `--scale worker=2` различаются сами, хотя переменные у реплик одни и те же. Без `service.version` подставляется версия пакета.
+
+Семплирование задаёт `OTEL_TRACES_SAMPLER`. На стенде `parentbased_always_on`: хранится каждый трейс, это 40 задач в секунду по 10–15 спанов, Tempo справляется. Для прода с источником на сотни задач в секунду я бы оставил SDK на `parentbased_always_on` и решал в Collector хвостовым семплированием (`tail_sampling` из contrib): все трейсы с ошибками и медленнее SLO сохраняются, из остальных 5–10%. Если Collector-слой такую нагрузку не тянет, головное семплирование — `parentbased_traceidratio` с `OTEL_TRACES_SAMPLER_ARG=0.05`. Решение принимает корень (API или источник), воркеры следуют флагу из `traceparent`, трейсы не рвутся. Цена — теряется 95% трейсов с ошибками.
+
+### метрики
+
+| метрика | тип | лейблы | откуда |
+|---|---|---|---|
+| `http_server_request_duration_seconds` | histogram | `http_route`, `http_request_method`, `http_response_status_code` | автоинструментация FastAPI: число запросов по маршруту и коду (`_count`), в том числе 503, и длительность ответа |
+| `fraud_api_tasks_total` | counter | `outcome`: accepted, rejected | API |
+| `fraud_source_published_total` | counter | — | источник |
+| `fraud_source_rejected_total` | counter | — | источник: nack при reject-publish или нет подтверждения |
+| `fraud_source_backoff_seconds_total` | counter | — | источник: суммарное время ожидания |
+| `fraud_source_pause_seconds` | gauge | — | источник: текущая пауза |
+| `fraud_worker_tasks_total` | counter | `result`: ok, duplicate, error, dlq, cancelled | воркер: результат каждой попытки |
+| `fraud_worker_in_flight` | gauge | — | воркер: задачи в работе |
+| `fraud_worker_redeliveries_total` | counter | — | воркер: доставки с `x-delivery-count > 0` |
+| `fraud_inference_duration_seconds` | histogram | — | воркер |
+| `fraud_task_duration_seconds`, `fraud_task_queue_wait_seconds` | histogram | — | воркер: от публикации до коммита результата в базе и ожидание в очереди |
+| `fraud_queue_max_length` | gauge | `queue` | все сервисы: лимит x-max-length из конфигурации, линия на графике и знаменатель алерта |
+| `messaging_publish_duration_seconds`, `messaging_process_duration_seconds` | histogram | `messaging_system`, `messaging_destination_name`, `error_type` | OpenTelemetry-middleware FastStream: ожидание подтверждения брокера и обработка сообщения целиком |
+| `process_memory_usage_bytes`, `process_cpu_time_seconds_total` | gauge, counter | `type` у процессора | runtime-метрики OpenTelemetry (`opentelemetry-instrumentation-system-metrics`) |
+| `rabbitmq_detailed_queue_messages_ready`, `_unacked`, `rabbitmq_detailed_queue_messages`, `rabbitmq_detailed_queue_consumers` | gauge | `queue` | Prometheus-плагин RabbitMQ, `/metrics/detailed`, семейства `queue_coarse_metrics` и `queue_consumer_count` |
+| `rabbitmq_process_resident_memory_bytes` | gauge | — | Prometheus-плагин RabbitMQ, `/metrics` |
+
+К каждому ряду Collector добавляет `job` = `service.name` и `instance` = `service.instance.id`. Остальные атрибуты ресурса уходят в отдельный ряд `target_info`.
+
+Глубину очереди, DLQ и неподтверждённые сообщения приложение не считает: их отдаёт сам RabbitMQ. Всё, что в прошлой работе снимал `scripts/experiment.py`, теперь считается автоматически: глубина, задачи у воркеров, скорость источника и обработки, отказы и пауза, время задачи и ожидание в очереди, память процессов.
+
+Границы бакетов считаются из конфигурации (`core/telemetry.py`, `View` в `MeterProvider`), а не берутся по умолчанию:
+
+- inference — вокруг `INFERENCE_SECONDS`: 0.1, 0.2, 0.205, 0.21, 0.22, 0.25, 0.3, 0.4, 0.6, 1, 2 с. Реальные значения 0,21–0,25 с попадают в пять узких бакетов, а не в один «от 0,1 до 0,25», как было бы по умолчанию.
+- время задачи и ожидание в очереди — вокруг времени, за которое один воркер разбирает полную очередь, `⌈QUEUE_MAX_LENGTH × INFERENCE_SECONDS / WORKER_CONCURRENCY⌉ = 5 с`: от 0,25 до 100 с. Отдельно видны 2,5 с при двух воркерах и 5 с при одном.
+- ответ API и публикация в брокер — от 2 мс до 0,5 с плюс `PUBLISH_TIMEOUT_SECONDS` и его кратные, хвост, когда брокер не ответил.
+- обработка сообщения целиком — бакеты inference плюс паузы перед повтором `RETRY_BASE_SECONDS × 2ⁿ`.
+
+У гистограмм FastStream по умолчанию границы 0, 5, 10 … 10 000 секунд, и вся реальная латентность падала бы в первый бакет, поэтому им тоже заданы свои. Размеры тел HTTP-запросов, которые FastAPI-инструментация пишет гистограммами, отброшены через `DropAggregation`. Внутренности Erlang VM из `/metrics` RabbitMQ (2200 рядов, на дашборде не нужны) отброшены `metric_relabel_configs`.
+
+**Оценка числа рядов.** Обозначения: W — живые воркеры (2), S — источники за последние 5 минут (1), A — экземпляры API (1).
+
+| метрика | расчёт | рядов |
+|---|---|---|
+| `fraud_worker_tasks_total` | W × 5 результатов | 10 |
+| `fraud_worker_in_flight`, `fraud_worker_redeliveries_total` | W × 2 | 4 |
+| `fraud_inference_duration_seconds` | W × (12 бакетов + sum + count) | 28 |
+| `fraud_task_duration_seconds`, `fraud_task_queue_wait_seconds` | 2 × W × (14 бакетов + 2) | 64 |
+| `fraud_source_*` | S × 4 | 4 |
+| `fraud_api_tasks_total` | A × 2 исхода | 2 |
+| `http_server_request_duration_seconds` | A × ~8 живых сочетаний маршрут × метод × код × (12 + 2) | 112 |
+| `fraud_queue_max_length`, `target_info` | 2 × (A + W + S) | 8 |
+| `process_*` | (A + W + S) × 4 ряда | 16 |
+| `messaging_*_duration_seconds` | (A + S) публикации × (12 + 2) + W обработки × (14 + 2) | 60 |
+| RabbitMQ по очередям | 2 очереди × 11 показателей и служебный `queue_info` | 23 |
+| RabbitMQ общий `/metrics` после фильтра `rabbitmq_.*` | | 228 |
+| **итого** | | **≈ 560** |
+
+Замер на стенде с двумя воркерами: 241 ряд у сервисов приложения (`count({job=~"fraud-.*"})`) и 251 у RabbitMQ.
+
+С лейблом task_id каждая задача стала бы новым рядом. Один прогон файла на 5000 строк добавил бы 5000 рядов к `fraud_worker_tasks_total`, 5000 × 14 = 70 000 к гистограмме inference и ещё 2 × 5000 × 16 = 160 000 к гистограммам времени задачи: около 235 000 рядов вместо 560. Каждый живёт в голове TSDB часами и стоит единицы килобайт памяти. Prometheus с лимитом 256 МБ на таком прогоне упадёт по OOM, а после следующего файла рядов станет вдвое больше.
+
+### Grafana
+
+- **Источники данных** (`grafana/provisioning/datasources/datasources.yaml`) — Prometheus, Loki, Tempo с фиксированными uid и связями.
+- **Из лога в трейс**: derived field `trace_id` в Loki. В деталях строки появляется ссылка «Открыть трейс».
+- **Из трейса в логи**: `tracesToLogsV2` в Tempo. Кнопка на спане открывает `{service=~"fraud-.+"} |= "<trace_id>"`, то есть логи всего трейса из всех сервисов.
+- **Exemplars**: гистограммы, записанные внутри спана, несут trace_id в exemplar (OpenMetrics с Collector, `--enable-feature=exemplar-storage` у Prometheus). Точки на графиках латентности ведут в трейс конкретной медленной задачи.
+- **Дашборд «Конвейер»** (`grafana/dashboards/pipeline.json`) открывается домашним. Переменные `queue` (рабочая очередь, её DLQ — с хвостом `.dlq`), `worker` (экземпляры воркеров, «All» — это регулярка `.*`, так что новый воркер появляется на графиках без правки дашборда) и `service`. Единицы подписаны у каждой панели, счётчики везде под `rate` или `increase`. Что на нём:
+    - плитки «сейчас»: в очереди, лимит, воркеров, обработано, ответов 503, сколько ждал источник, в DLQ;
+    - глубина очереди с красной пунктирной линией лимита x-max-length;
+    - скорость источника и пропускная способность воркеров на одном графике, рядом разбивка по воркерам и задачи в работе;
+    - p50, p95, p99 inference и ответа API, время задачи и ожидание в очереди;
+    - доля 503, отказы брокера источнику и его пауза, DLQ, ошибки и повторные доставки;
+    - память и процессор процессов;
+    - панель последних ошибок и панель ключевых событий из Loki.
+- **Алерты** (`grafana/provisioning/alerting/rules.yaml`, Grafana Alerting, группа вычисляется раз в 10 с):
+
+| алерт | условие | for | почему так |
+|---|---|---|---|
+| Очередь задач заполнена больше чем на 90% | `max by (queue) (max_over_time(ready[30s])) / on (queue) x-max-length > 0.9` | 1m | С reject-publish очередь у лимита значит, что источник уже притормаживают. Под нагрузкой глубина пилит между 70 и 100%: источник после отказа спит, воркеры за это время вычерпывают десятки задач. Мгновенное значение то и дело ниже 90% и сбрасывало бы `for`. Максимум за 30 с отвечает на вопрос «упиралась ли очередь в лимит в этом окне». `for: 1m` отсекает короткие всплески, алерт срабатывает, только когда воркеры не успевают стабильно |
+| В DLQ есть сообщения | `max by (queue) (messages{queue=~".+\\.dlq"}) > 0` | 30s | Любая задача в DLQ — результат, который никто не получит без человека. Число в DLQ само не уменьшается и не колеблется, дребезга нет. `for: 30s` — два-три скрейпа подряд против случайного значения одного опроса. Для того, что разбирают руками, полминуты задержки не важны |
+
+Имя очереди в правилах не прописано: глубина сопоставляется с лимитом по метке `queue`, а лимит каждый сервис отдаёт с именем из `TASKS_QUEUE`. На каждую очередь заводится свой экземпляр алерта, с `TASKS_QUEUE=payments` всё работает без правки правил. Доставка уведомлений не настроена: на стенде достаточно состояния Firing в разделе Alerting.
+
+### бюджет памяти
+
+У каждого сервиса стека задан `mem_limit`. Go-сервисам (Loki, Tempo, Prometheus, Grafana, Collector) задан ещё `GOMEMLIMIT` около 75% лимита: сборщик мусора начинает работать активнее до того, как контейнер упрётся в OOM. Ближе к лимиту ставить нельзя: при 280 из 320 МБ Tempo после нескольких нагрузочных прогонов ушёл в бесконечную сборку мусора (CPU 860%), его внутренние запросы перестали укладываться в таймаут, и Grafana не находила трейсы с ошибкой `context deadline exceeded`. Поэтому Tempo дано 512 МБ: после рестарта он перечитывает WAL и держит в памяти до 400 МБ. Retention на стенде короткий: Loki 72 часа, Tempo 48 часов, Prometheus 2 дня. Данные в именованных томах, у Loki, Tempo, Prometheus и Grafana есть healthcheck. Образ Tempo distroless, поэтому `observability/tempo/Dockerfile` добавляет в него статический busybox ради одной команды `wget` в проверке готовности.
+
+| сервис | лимит | `docker stats` под нагрузкой | из них anon |
+|---|---|---|---|
+| Loki | 256 МБ | 160 МБ | 99 МБ |
+| Vector | 128 МБ | 105 МБ | 48 МБ |
+| Tempo | 512 МБ | 202–400 МБ | 130–290 МБ |
+| OTel Collector | 192 МБ | 50 МБ | — |
+| Prometheus | 192 МБ | 74 МБ | 52 МБ |
+| Grafana | 256 МБ | 115 МБ | 110 МБ |
+| **итого** | **1536 МБ** | **≈ 706–900 МБ** | **≈ 490–650 МБ** |
+
+`docker stats` считает вместе с анонимной памятью активный файловый кэш: прочитанные чанки Loki, блоки Tempo, файлы Grafana. Кэш ядро вытесняет само раньше, чем контейнер упрётся в лимит, поэтому для OOM важна колонка anon из `memory.stat` контейнера. Сразу после старта Grafana показывает до 280 МБ, почти всё это кэш прочитанных файлов. Collector — distroless-образ, внутри нечем прочитать `memory.stat`.
+
+Замер `docker stats --no-stream` во время прогона источника на 4000 строк с двумя воркерами и 400 параллельными запросами к API (167 ответов 202, 233 ответа 503):
+
+```text
+NAME                                     MEM USAGE / LIMIT     CPU %
+fraud-detector-source-run-00b34df483fd   63.55MiB / 5.782GiB   10.54%
+fraud-detector-grafana-1                 115.2MiB / 320MiB     0.71%
+fraud-detector-tempo-1                   202.4MiB / 320MiB     0.38%
+fraud-detector-otel-collector-1          49.5MiB / 256MiB      0.35%
+fraud-detector-worker-2                  250MiB / 5.782GiB     39.45%
+fraud-detector-worker-1                  253.9MiB / 5.782GiB   39.68%
+fraud-detector-app-1                     115.9MiB / 5.782GiB   1.16%
+fraud-detector-loki-1                    160.1MiB / 256MiB     1.91%
+fraud-detector-prometheus-1              73.76MiB / 256MiB     5.57%
+fraud-detector-vector-1                  104.9MiB / 128MiB     5.62%
+fraud-detector-rabbitmq-1                126.1MiB / 5.782GiB   13.38%
+fraud-detector-db-1                      64.77MiB / 5.782GiB   4.79%
+```
+
+### если хранилище телеметрии лежит
+
+Проверено на стенде: при остановленном Collector API отвечает 202 за 45–65 мс, воркеры продолжают обрабатывать.
+
+- **Collector остановлен.** Экспорт идёт в фоновых потоках SDK, приложение не ждёт. Неотправленные спаны копятся в очереди `BatchSpanProcessor` (до 2048) и сверх неё выбрасываются. Экспорт метрик повторяется до `OTEL_EXPORTER_OTLP_TIMEOUT` (3 с) и бросает пачку. Счётчики накопительные, поэтому после возврата Collector их значения верны, пропадает только кусок графика. Предупреждения SDK о недоступном Collector фильтр `ThrottleFilter` пропускает не чаще раза в минуту на каждый вид.
+- **Tempo остановлен.** Collector держит трейсы в очереди экспортёра и повторяет отправку. `memory_limiter` не даст ему раздуться: при нехватке памяти он отказывает SDK в приёме, и данные отбрасываются на стороне приложения. Это противодавление и сброс нагрузки, как у нашей очереди задач, только для телеметрии.
+- **Loki остановлен.** Vector держит в памяти до 10 000 событий, сверх этого выбрасывает новые (`when_full: drop_newest`). Логи при этом лежат в json-файлах Docker (по 3 файла на 10 МБ на контейнер).
+- **Vector остановлен.** Источник `docker_logs` после запуска читает логи с текущего момента. Всё, что контейнеры написали за время простоя, остаётся только в json-файлах Docker и в Loki не попадёт.

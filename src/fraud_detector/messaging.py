@@ -1,14 +1,59 @@
+import logging
+from collections.abc import Mapping
+from typing import Any
+
+import structlog
 from aiormq.abc import DeliveredMessage
 from aiormq.exceptions import AMQPError
+from faststream import BaseMiddleware
 from faststream.rabbit import ExchangeType, QueueType, RabbitBroker, RabbitExchange, RabbitQueue
+from faststream.rabbit.opentelemetry import RabbitTelemetryMiddleware
 from faststream.rabbit.schemas.queue import QuorumQueueArgs
 
 from fraud_detector.core.config import Settings
 from fraud_detector.schemas.tasks import TaskMessage
 
+TASK_ID_HEADER = "x-task-id"
+
 
 class TaskRejectedError(Exception):
     pass
+
+
+def task_id_from_headers(headers: Mapping[str, Any] | None) -> str | None:
+    value = (headers or {}).get(TASK_ID_HEADER)
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    return str(value) if value else None
+
+
+class TaskContextMiddleware(BaseMiddleware):
+    """Кладёт task_id из заголовка в contextvars, и он попадает во все записи обработчика.
+
+    on_receive срабатывает раньше всех остальных шагов обработки, поэтому task_id есть
+    и в служебных записях FastStream о получении и об ошибке. aiormq обрабатывает каждое
+    сообщение в своей asyncio-задаче, значит, привязка не протекает в соседние сообщения.
+    """
+
+    async def on_receive(self) -> None:
+        if self.msg is None:
+            return
+        task_id = task_id_from_headers(getattr(self.msg, "headers", None))
+        if task_id is None:
+            structlog.contextvars.unbind_contextvars("task_id")
+        else:
+            structlog.contextvars.bind_contextvars(task_id=task_id)
+
+
+def make_broker(url: str, **options: Any) -> RabbitBroker:
+    """Брокер с трейсингом через заголовок traceparent и логами в общем JSON-формате."""
+    return RabbitBroker(
+        url,
+        logger=logging.getLogger("faststream"),
+        log_level=logging.DEBUG,
+        middlewares=[RabbitTelemetryMiddleware(), TaskContextMiddleware],
+        **options,
+    )
 
 
 def tasks_exchange(settings: Settings) -> RabbitExchange:
@@ -70,6 +115,8 @@ async def publish_task(broker: RabbitBroker, settings: Settings, message: TaskMe
             persist=True,
             mandatory=True,
             message_id=str(message.task_id),
+            correlation_id=str(message.task_id),
+            headers={TASK_ID_HEADER: str(message.task_id)},
             content_type="application/json",
             timeout=settings.publish_timeout_seconds,
         )
