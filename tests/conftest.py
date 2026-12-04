@@ -13,8 +13,11 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic_ai import models
 
 from fraud_detector.core.config import Settings
+
+models.ALLOW_MODEL_REQUESTS = False
 
 SPANS = InMemorySpanExporter()
 METRICS = InMemoryMetricReader()

@@ -2,7 +2,7 @@ import math
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +40,13 @@ class Settings(BaseSettings):
 
     source_min_backoff_seconds: float = Field(default=0.01, gt=0)
     source_max_backoff_seconds: float = Field(default=0.5, gt=0)
+
+    llm_base_url: str = "https://ftii.llm.actcognitive.org/v1"
+    llm_api_key: SecretStr | None = None
+    llm_model: str = "bonsai2-27b"
+    api_url: str = "http://127.0.0.1:8000"
+    prometheus_url: str = "http://127.0.0.1:9090"
+    loki_url: str = "http://127.0.0.1:3100"
 
     @property
     def bounded_queue(self) -> bool:

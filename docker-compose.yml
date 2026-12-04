@@ -6,6 +6,7 @@ include:
 x-queue-env: &queue-env
   RABBIT_URL: amqp://guest:guest@rabbitmq:5672/
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  TASKS_QUEUE: ${TASKS_QUEUE:-tasks}
   QUEUE_MAX_LENGTH: ${QUEUE_MAX_LENGTH:-100}
   MAX_DELIVERIES: ${MAX_DELIVERIES:-3}
   WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
@@ -121,6 +122,29 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+    logging: *logging
+
+  agent:
+    build: *build
+    image: fraud-detector:local
+    profiles: ["agent"]
+    command: ["fraud-agent"]
+    labels:
+      ru.fraud-detector.observability: "true"
+    environment:
+      <<: *queue-env
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://ftii.llm.actcognitive.org/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-bonsai2-27b}
+      API_URL: http://app:8000
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+    depends_on:
+      app:
+        condition: service_started
     healthcheck:
       disable: true
     restart: "no"
