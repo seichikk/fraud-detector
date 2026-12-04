@@ -1,12 +1,27 @@
 name: fraud-detector
 
+include:
+  - path: observability/compose.yaml
+
 x-queue-env: &queue-env
   RABBIT_URL: amqp://guest:guest@rabbitmq:5672/
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  TASKS_QUEUE: ${TASKS_QUEUE:-tasks}
   QUEUE_MAX_LENGTH: ${QUEUE_MAX_LENGTH:-100}
   MAX_DELIVERIES: ${MAX_DELIVERIES:-3}
   WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
   INFERENCE_SECONDS: ${INFERENCE_SECONDS:-0.2}
+
+x-telemetry-env: &telemetry-env
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_EXPORTER_OTLP_TIMEOUT: ${OTEL_EXPORTER_OTLP_TIMEOUT:-3}
+  OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
+  OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1.0}
+  OTEL_BSP_SCHEDULE_DELAY: ${OTEL_BSP_SCHEDULE_DELAY:-2000}
+  OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-5000}
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${DEPLOY_ENV:-dev}
 
 x-database-url: &database-url postgresql+asyncpg://${POSTGRES_USER:-fraud}:${POSTGRES_PASSWORD:-fraud}@db:5432/${POSTGRES_DB:-fraud}
 
@@ -52,7 +67,8 @@ services:
         GIT_SHA: ${GIT_SHA:-local}
     image: fraud-detector:local
     environment:
-      <<: *queue-env
+      <<: [*queue-env, *telemetry-env]
+      OTEL_SERVICE_NAME: fraud-api
       DATABASE_URL: *database-url
     ports:
       - "8000:8000"
@@ -73,7 +89,8 @@ services:
     image: fraud-detector:local
     command: ["fraud-worker"]
     environment:
-      <<: *queue-env
+      <<: [*queue-env, *telemetry-env]
+      OTEL_SERVICE_NAME: fraud-worker
       DATABASE_URL: *database-url
       MLFLOW_TRACKING_URI: http://mlflow:5000
       WORKER_HOST: 0.0.0.0
@@ -97,12 +114,37 @@ services:
     image: fraud-detector:local
     profiles: ["batch"]
     command: ["fraud-source", "--file", "/data/raw/transactions.csv"]
-    environment: *queue-env
+    environment:
+      <<: [*queue-env, *telemetry-env]
+      OTEL_SERVICE_NAME: fraud-source
     volumes:
       - ./data:/data:ro
     depends_on:
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+    logging: *logging
+
+  agent:
+    build: *build
+    image: fraud-detector:local
+    profiles: ["agent"]
+    command: ["fraud-agent"]
+    labels:
+      ru.fraud-detector.observability: "true"
+    environment:
+      <<: *queue-env
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://ftii.llm.actcognitive.org/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-bonsai2-27b}
+      API_URL: http://app:8000
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+    depends_on:
+      app:
+        condition: service_started
     healthcheck:
       disable: true
     restart: "no"

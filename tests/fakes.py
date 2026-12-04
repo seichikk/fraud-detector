@@ -2,6 +2,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
+
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from fraud_detector.schemas.tasks import TaskMessage, TaskResult, Transaction
 
@@ -55,3 +58,28 @@ class MemoryStore:
             return False
         self.results[message.task_id] = result
         return True
+
+
+def metric_points(reader: InMemoryMetricReader, name: str) -> list[Any]:
+    """Точки метрики из тестового MeterProvider; счётчики накопительные за весь прогон."""
+    data = reader.get_metrics_data()
+    if data is None:
+        return []
+    return [
+        point
+        for resource_metrics in data.resource_metrics
+        for scope_metrics in resource_metrics.scope_metrics
+        for metric in scope_metrics.metrics
+        if metric.name == name
+        for point in metric.data.data_points
+    ]
+
+
+def counter_value(reader: InMemoryMetricReader, name: str, **attributes: str) -> float:
+    return float(
+        sum(
+            point.value
+            for point in metric_points(reader, name)
+            if all(point.attributes.get(key) == value for key, value in attributes.items())
+        )
+    )

@@ -1,16 +1,16 @@
 import asyncio
-import logging
 import time
 from collections.abc import Sequence
 from typing import Protocol
 
 import aiormq
+import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from fraud_detector.schemas.system import ComponentHealth
 
-logger = logging.getLogger(__name__)
+logger = structlog.stdlib.get_logger(__name__)
 
 
 class HealthCheck(Protocol):
@@ -56,7 +56,12 @@ async def probe(check: HealthCheck, limit_seconds: float) -> ComponentHealth:
         async with asyncio.timeout(limit_seconds):
             version = await check.fetch_version()
     except TimeoutError:
-        logger.warning("%s не ответил за %.1f с", check.name, limit_seconds)
+        logger.warning(
+            "компонент не ответил вовремя",
+            _event="health.timeout",
+            component=check.name,
+            limit_seconds=limit_seconds,
+        )
         return ComponentHealth(
             name=check.name,
             status="error",
@@ -64,7 +69,12 @@ async def probe(check: HealthCheck, limit_seconds: float) -> ComponentHealth:
             error="превышено время ожидания",
         )
     except Exception as exc:
-        logger.warning("%s недоступен: %r", check.name, exc)
+        logger.warning(
+            "компонент недоступен",
+            _event="health.unavailable",
+            component=check.name,
+            error=type(exc).__name__,
+        )
         return ComponentHealth(
             name=check.name,
             status="error",

@@ -1,0 +1,153 @@
+x-observability: &observability
+  restart: unless-stopped
+  labels:
+    ru.fraud-detector.observability: "true"
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  loki:
+    <<: *observability
+    image: grafana/loki:${LOKI_VERSION:-3.5.12}
+    profiles: ["logs", "observability"]
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    environment:
+      GOMEMLIMIT: 190MiB
+    volumes:
+      - ./loki.yaml:/etc/loki/loki.yaml:ro
+      - loki_data:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3100/ready"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 12
+
+  vector:
+    <<: *observability
+    image: timberio/vector:${VECTOR_VERSION:-0.49.0-alpine}
+    profiles: ["logs", "observability"]
+    command: ["--config", "/etc/vector/vector.yaml"]
+    environment:
+      COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-fraud-detector}
+      DEPLOY_ENV: ${DEPLOY_ENV:-dev}
+      VECTOR_LOG: warn
+    volumes:
+      - ./log-agent/vector.yaml:/etc/vector/vector.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - vector_data:/var/lib/vector
+    depends_on:
+      loki:
+        condition: service_healthy
+    mem_limit: 128m
+
+  tempo:
+    <<: *observability
+    build:
+      context: ./tempo
+      args:
+        TEMPO_VERSION: ${TEMPO_VERSION:-2.9.5}
+    image: fraud-detector-tempo:${TEMPO_VERSION:-2.9.5}
+    profiles: ["traces", "observability"]
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    environment:
+      GOMEMLIMIT: 380MiB
+    volumes:
+      - ./tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    ports:
+      - "127.0.0.1:3200:3200"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/busybox", "wget", "-q", "--spider", "http://127.0.0.1:3200/ready"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 12
+
+  otel-collector:
+    <<: *observability
+    image: otel/opentelemetry-collector:${OTEL_COLLECTOR_VERSION:-0.139.0}
+    profiles: ["traces", "metrics", "observability"]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    environment:
+      GOMEMLIMIT: 140MiB
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    mem_limit: 192m
+
+  prometheus:
+    <<: *observability
+    image: prom/prometheus:${PROMETHEUS_VERSION:-v3.5.5}
+    profiles: ["metrics", "observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yaml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --enable-feature=exemplar-storage
+    environment:
+      GOMEMLIMIT: 140MiB
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 12
+
+  grafana:
+    <<: *observability
+    image: grafana/grafana:${GRAFANA_VERSION:-12.4.15}
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pipeline.json
+      GF_LOG_LEVEL: warn
+      GOMEMLIMIT: 190MiB
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 12
+
+volumes:
+  loki_data:
+  vector_data:
+  tempo_data:
+  prometheus_data:
+  grafana_data:

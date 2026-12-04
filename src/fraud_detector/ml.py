@@ -1,5 +1,5 @@
 import asyncio
-import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -7,12 +7,17 @@ from typing import Any, Protocol
 import mlflow
 import mlflow.sklearn
 import pandas as pd
+import structlog
 from mlflow import MlflowClient
+from opentelemetry import trace
 
 from fraud_detector.core.config import Settings
 from fraud_detector.schemas.tasks import Transaction
 
-logger = logging.getLogger(__name__)
+logger = structlog.stdlib.get_logger(__name__)
+tracer = trace.get_tracer(__name__)
+
+os.environ.setdefault("MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR", "false")
 
 
 class Predictor(Protocol):
@@ -51,21 +56,46 @@ def _load_once(settings: Settings) -> MlflowPredictor:
 
 async def load_predictor(settings: Settings) -> MlflowPredictor:
     uri = model_uri(settings)
-    for attempt in range(1, settings.model_load_attempts + 1):
-        try:
-            predictor = await asyncio.to_thread(_load_once, settings)
-        except Exception as exc:
-            logger.warning(
-                "не удалось загрузить %s (попытка %s из %s): %s",
-                uri,
-                attempt,
-                settings.model_load_attempts,
-                exc,
-            )
-            if attempt == settings.model_load_attempts:
-                raise RuntimeError(f"Не удалось загрузить модель {uri}") from exc
-            await asyncio.sleep(settings.model_load_retry_seconds)
-        else:
-            logger.info("модель %s загружена, версия %s", uri, predictor.version)
-            return predictor
+    model = {"model_name": settings.mlflow_model_name, "model_alias": settings.mlflow_model_alias}
+    with tracer.start_as_current_span(
+        "model.load",
+        attributes={
+            "ml.model.name": settings.mlflow_model_name,
+            "ml.model.alias": settings.mlflow_model_alias,
+        },
+    ) as span:
+        for attempt in range(1, settings.model_load_attempts + 1):
+            try:
+                predictor = await asyncio.to_thread(_load_once, settings)
+            except Exception as exc:
+                span.add_event("load_failed", {"attempt": attempt, "error": type(exc).__name__})
+                if attempt == settings.model_load_attempts:
+                    logger.error(
+                        "модель так и не загрузилась, воркер не сможет считать задачи",
+                        _event="model.load_failed",
+                        **model,
+                        attempts=attempt,
+                        exc_info=exc,
+                    )
+                    raise RuntimeError(f"Не удалось загрузить модель {uri}") from exc
+                logger.warning(
+                    "не удалось загрузить модель, повторю",
+                    _event="model.load_retry",
+                    **model,
+                    attempt=attempt,
+                    max_attempts=settings.model_load_attempts,
+                    error=str(exc),
+                )
+                await asyncio.sleep(settings.model_load_retry_seconds)
+            else:
+                span.set_attribute("ml.model.version", predictor.version)
+                logger.info(
+                    "модель загружена",
+                    _event="model.loaded",
+                    **model,
+                    model_version=predictor.version,
+                    model_uri=uri,
+                    attempt=attempt,
+                )
+                return predictor
     raise RuntimeError(f"Не удалось загрузить модель {uri}")

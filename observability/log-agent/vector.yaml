@@ -1,0 +1,75 @@
+data_dir: /var/lib/vector
+
+api:
+  enabled: false
+
+sources:
+  containers:
+    type: docker_logs
+    include_labels:
+      - "com.docker.compose.project=${COMPOSE_PROJECT}"
+
+transforms:
+  without_stack:
+    type: filter
+    inputs: [containers]
+    condition: '.label."ru.fraud-detector.observability" != "true"'
+
+  labels:
+    type: remap
+    inputs: [without_stack]
+    source: |
+      parsed, err = parse_json(to_string(.message) ?? "")
+      if err != null || !is_object(parsed) {
+        parsed = {}
+      }
+      fields = object!(parsed)
+
+      .service = fields.service
+      if !is_string(.service) || .service == "" {
+        .service = .label."com.docker.compose.service"
+      }
+      if !is_string(.service) || .service == "" {
+        .service = "unknown"
+      }
+
+      .level = fields.level
+      if !is_string(.level) {
+        found, err = parse_regex(
+          to_string(.message) ?? "",
+          r'(?i)\b(?P<level>debug|info|notice|log|warn|warning|error|fatal|critical|panic)\b'
+        )
+        word = if err == null { downcase(string!(found.level)) } else { "info" }
+        .level = if includes(["warn", "warning"], word) {
+          "warning"
+        } else if includes(["error", "fatal", "critical", "panic"], word) {
+          "error"
+        } else if word == "debug" {
+          "debug"
+        } else {
+          "info"
+        }
+      }
+
+      .env = fields.env
+      if !is_string(.env) {
+        .env = "${DEPLOY_ENV}"
+      }
+
+sinks:
+  loki:
+    type: loki
+    inputs: [labels]
+    endpoint: http://loki:3100
+    encoding:
+      codec: text
+    labels:
+      service: "{{ service }}"
+      level: "{{ level }}"
+      env: "{{ env }}"
+    healthcheck:
+      enabled: false
+    buffer:
+      type: memory
+      max_events: 10000
+      when_full: drop_newest

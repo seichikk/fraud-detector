@@ -1,0 +1,84 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: pipeline
+    folder: Fraud detector
+    interval: 10s
+    rules:
+      - uid: queue-almost-full
+        title: Очередь задач заполнена больше чем на 90%
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: >-
+                max by (queue) (
+                  max_over_time(rabbitmq_detailed_queue_messages_ready[30s])
+                )
+                / on (queue) max by (queue) (fraud_queue_max_length > 0)
+              instant: true
+              intervalMs: 5000
+              maxDataPoints: 43200
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.9]
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+        annotations:
+          summary: Очередь {{ $labels.queue }} почти полна дольше минуты
+          description: >-
+            Заполнение {{ humanizePercentage $values.A.Value }} от x-max-length.
+            Воркеры не успевают за источником: подключите ещё воркер или проверьте
+            скорость inference.
+
+      - uid: dead-letters
+        title: В DLQ есть сообщения
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: max by (queue) (rabbitmq_detailed_queue_messages{queue=~".+\\.dlq"})
+              instant: true
+              intervalMs: 5000
+              maxDataPoints: 43200
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        for: 30s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+        annotations:
+          summary: В {{ $labels.queue }} лежат сообщения
+          description: >-
+            В DLQ {{ $values.A.Value }} сообщ. Причина каждого — в логах:
+            {service="fraud-worker"} | json | event="task.dead_lettered", поле reason.
